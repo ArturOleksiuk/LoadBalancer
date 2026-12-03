@@ -15,9 +15,13 @@ public sealed class LeastConnectionsStrategy : ILoadBalancingStrategy
 
         foreach (Server server in servers)
         {
-            // Keeping the first match makes equal-load selection deterministic.
-            if (server.IsAvailable &&
-                (selectedServer is null || server.ActiveConnections < selectedServer.ActiveConnections))
+            if (!server.IsAvailable)
+            {
+                continue;
+            }
+
+            if (selectedServer is null ||
+                    server.ActiveConnections < selectedServer.ActiveConnections)
             {
                 selectedServer = server;
             }
