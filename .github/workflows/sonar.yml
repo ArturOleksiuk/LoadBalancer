@@ -1,5 +1,5 @@
 
-name: SonarQube Analysis
+name: Build, Test and Analyze
 
 on:
   push:
@@ -10,11 +10,13 @@ on:
 
 jobs:
   sonar:
-    name: Build and analyze
+    name: Build, test and analyze
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     env:
-      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_ENABLED: ${{ secrets.SONAR_TOKEN != '' && vars.SONAR_PROJECT_KEY != '' && vars.SONAR_ORGANIZATION_KEY != '' }}
       SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
       SONAR_ORGANIZATION_KEY: ${{ vars.SONAR_ORGANIZATION_KEY }}
 
@@ -30,14 +32,20 @@ jobs:
           dotnet-version: '11.0.100'
 
       - name: Install SonarScanner
+        if: env.SONAR_ENABLED == 'true'
         run: dotnet tool install --global dotnet-sonarscanner
 
       - name: Begin SonarQube analysis
+        if: env.SONAR_ENABLED == 'true'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         run: |
           dotnet sonarscanner begin \
             /k:"$SONAR_PROJECT_KEY" \
             /o:"$SONAR_ORGANIZATION_KEY" \
             /d:sonar.host.url="https://sonarcloud.io" \
+            /d:sonar.cs.opencover.reportsPaths="TestResults/*/coverage.opencover.xml" \
+            /d:sonar.cs.vstest.reportsPaths="TestResults/*.trx" \
             /d:sonar.token="$SONAR_TOKEN"
 
       - name: Restore dependencies
@@ -46,7 +54,45 @@ jobs:
       - name: Build solution
         run: dotnet build LoadBalancer.sln --no-restore --no-incremental
 
+      - name: Run xUnit tests with coverage
+        id: tests
+        run: >-
+          dotnet test LoadBalancer.Tests/LoadBalancer.Tests.csproj --no-build
+          --results-directory TestResults --logger "trx;LogFileName=LoadBalancer.Tests.trx"
+          --collect "XPlat Code Coverage"
+          -- DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=opencover,cobertura
+
+      - name: Verify coverage reports
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          root = Path('TestResults')
+          for filename, summary_path, counter in (
+              ('coverage.cobertura.xml', '.', 'lines-valid'),
+              ('coverage.opencover.xml', './Summary', 'numSequencePoints'),
+          ):
+              # VSTest also copies coverage into a deeper TRX attachment directory.
+              reports = list(root.glob(f'*/{filename}'))
+              if len(reports) != 1:
+                  raise SystemExit(f'Expected one {filename}, found {len(reports)}')
+              summary = ElementTree.parse(reports[0]).getroot().find(summary_path)
+              if summary is None or int(summary.get(counter, '0')) == 0:
+                  raise SystemExit(f'{filename} contains no coverage data')
+          PY
+
+      - name: Upload test and coverage reports
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-and-coverage-reports
+          path: TestResults/
+
       - name: End SonarQube analysis
+        if: env.SONAR_ENABLED == 'true'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         run: |
           dotnet sonarscanner end \
             /d:sonar.token="$SONAR_TOKEN"

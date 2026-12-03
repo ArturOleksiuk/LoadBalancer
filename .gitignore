@@ -157,6 +157,9 @@ coverage*.json
 coverage*.xml
 coverage*.info
 
+# Generated local HTML coverage report
+/CoverageReport/
+
 # Visual Studio code coverage results
 *.coverage
 *.coveragexml
