@@ -30,6 +30,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Setup Python
+        id: python_setup
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
       - name: Score change risk
         id: risk
         env:
@@ -67,6 +73,7 @@ jobs:
             /d:sonar.host.url="https://sonarcloud.io" \
             /d:sonar.cs.opencover.reportsPaths="TestResults/*/coverage.opencover.xml" \
             /d:sonar.cs.vstest.reportsPaths="TestResults/*.trx" \
+            /d:sonar.python.coverage.reportPaths="TestResults/python/coverage.xml" \
             /d:sonar.qualitygate.wait=true \
             /d:sonar.token="$SONAR_TOKEN"
 
@@ -124,8 +131,18 @@ jobs:
                   raise SystemExit(f'{filename} contains no coverage data')
           PY
 
+      - name: Run Python tests with coverage
+        id: python_tests
+        if: ${{ !cancelled() && steps.python_setup.outcome == 'success' }}
+        run: |
+          python -m pip install -r LoadBalancer.Tests/requirements-python.txt
+          mkdir -p TestResults/python
+          python -m pytest LoadBalancer.Tests/python --cov --cov-report=term-missing \
+            --cov-report=xml:TestResults/python/coverage.xml \
+            --junitxml=TestResults/python/pytest.xml
+
       - name: Upload test and coverage reports
-        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure' || steps.python_tests.outcome == 'success' || steps.python_tests.outcome == 'failure') }}
         uses: actions/upload-artifact@v4
         with:
           name: test-and-coverage-reports
@@ -153,6 +170,7 @@ jobs:
           PRIORITIZED_STATUS: ${{ steps.prioritized.outcome }}
           TEST_STATUS: ${{ steps.tests.outcome }}
           COVERAGE_STATUS: ${{ steps.coverage.outcome }}
+          PYTHON_STATUS: ${{ steps.python_tests.outcome }}
           GATE_STATUS: ${{ steps.quality_gate.outcome }}
         run: |
           python3 - <<'PY'
@@ -190,6 +208,7 @@ jobs:
                   ('Prioritized tests', 'PRIORITIZED_STATUS', 'TestResults/prioritized/Prioritized.trx'),
                   ('Full test suite', 'TEST_STATUS', 'TestResults/LoadBalancer.Tests.trx'),
                   ('Coverage reports', 'COVERAGE_STATUS', None),
+                  ('Python tests and coverage', 'PYTHON_STATUS', None),
                   ('SonarQube Quality Gate', 'GATE_STATUS', None),
               ):
                   elapsed, result = test_metrics(Path(path)) if path else ('—', '—')
@@ -198,7 +217,12 @@ jobs:
               coverage = next(Path('TestResults').glob('*/coverage.cobertura.xml'), None)
               if coverage is not None:
                   data = ElementTree.parse(coverage).getroot().attrib
-                  print(f"\nCoverage: {float(data['line-rate']):.2%} lines, {float(data['branch-rate']):.2%} branches.", file=summary)
+                  print(f"\nC# coverage: {float(data['line-rate']):.2%} lines, {float(data['branch-rate']):.2%} branches.", file=summary)
+
+              python_coverage = Path('TestResults/python/coverage.xml')
+              if python_coverage.is_file():
+                  data = ElementTree.parse(python_coverage).getroot().attrib
+                  print(f"\nPython coverage: {float(data['line-rate']):.2%} lines, {float(data['branch-rate']):.2%} branches.", file=summary)
           PY
 
   high-risk-review:
