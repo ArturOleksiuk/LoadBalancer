@@ -8,15 +8,18 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   sonar:
     name: Build, test and analyze
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    outputs:
+      risk: ${{ steps.risk.outputs.risk }}
 
     env:
-      SONAR_ENABLED: ${{ secrets.SONAR_TOKEN != '' && vars.SONAR_PROJECT_KEY != '' && vars.SONAR_ORGANIZATION_KEY != '' }}
+      SONAR_REQUIRED: ${{ github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || (github.event.pull_request.user.login != 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository)) }}
       SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY }}
       SONAR_ORGANIZATION_KEY: ${{ vars.SONAR_ORGANIZATION_KEY }}
 
@@ -25,6 +28,20 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Score change risk
+        id: risk
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) python3 scripts/risk_score.py --base "$PR_BASE" --head "$PR_HEAD" --merge-base ;;
+            push) python3 scripts/risk_score.py --base "$PUSH_BEFORE" --head "$GITHUB_SHA" ;;
+            workflow_dispatch) python3 scripts/risk_score.py --base origin/main --head "$GITHUB_SHA" --merge-base ;;
+          esac
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
@@ -32,30 +49,53 @@ jobs:
           dotnet-version: '11.0.100'
 
       - name: Install SonarScanner
-        if: env.SONAR_ENABLED == 'true'
+        if: env.SONAR_REQUIRED == 'true'
         run: dotnet tool install --global dotnet-sonarscanner
 
       - name: Begin SonarQube analysis
-        if: env.SONAR_ENABLED == 'true'
+        if: env.SONAR_REQUIRED == 'true'
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         run: |
+          if [[ -z "$SONAR_TOKEN" || -z "$SONAR_PROJECT_KEY" || -z "$SONAR_ORGANIZATION_KEY" ]]; then
+            echo '::error::Missing SONAR_TOKEN, SONAR_PROJECT_KEY or SONAR_ORGANIZATION_KEY.'
+            exit 1
+          fi
           dotnet sonarscanner begin \
             /k:"$SONAR_PROJECT_KEY" \
             /o:"$SONAR_ORGANIZATION_KEY" \
             /d:sonar.host.url="https://sonarcloud.io" \
             /d:sonar.cs.opencover.reportsPaths="TestResults/*/coverage.opencover.xml" \
             /d:sonar.cs.vstest.reportsPaths="TestResults/*.trx" \
+            /d:sonar.qualitygate.wait=true \
             /d:sonar.token="$SONAR_TOKEN"
 
       - name: Restore dependencies
+        id: restore
         run: dotnet restore LoadBalancer.sln
 
       - name: Build solution
+        id: build
         run: dotnet build LoadBalancer.sln --no-restore --no-incremental
 
-      - name: Run xUnit tests with coverage
+      - name: Run prioritized xUnit tests
+        id: prioritized
+        if: steps.risk.outputs.risk == 'Low' || steps.risk.outputs.risk == 'Medium'
+        env:
+          RISK: ${{ steps.risk.outputs.risk }}
+        run: |
+          filter='Priority=High'
+          if [[ "$RISK" == 'Medium' ]]; then
+            filter+='|Priority=Medium'
+          fi
+          dotnet test LoadBalancer.Tests/LoadBalancer.Tests.csproj --no-build \
+            --filter "$filter" --results-directory TestResults/prioritized \
+            --logger 'trx;LogFileName=Prioritized.trx' \
+            -- RunConfiguration.TreatNoTestsAsError=true
+
+      - name: Run full xUnit suite with coverage
         id: tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: >-
           dotnet test LoadBalancer.Tests/LoadBalancer.Tests.csproj --no-build
           --results-directory TestResults --logger "trx;LogFileName=LoadBalancer.Tests.trx"
@@ -63,6 +103,8 @@ jobs:
           -- DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=opencover,cobertura
 
       - name: Verify coverage reports
+        id: coverage
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -90,9 +132,81 @@ jobs:
           path: TestResults/
 
       - name: End SonarQube analysis
-        if: env.SONAR_ENABLED == 'true'
+        id: quality_gate
+        if: env.SONAR_REQUIRED == 'true'
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         run: |
           dotnet sonarscanner end \
             /d:sonar.token="$SONAR_TOKEN"
+
+      - name: Write CI summary
+        if: ${{ always() }}
+        env:
+          RISK: ${{ steps.risk.outputs.risk }}
+          SCORE: ${{ steps.risk.outputs.score }}
+          FILES: ${{ steps.risk.outputs.files }}
+          ADDED: ${{ steps.risk.outputs.added }}
+          DELETED: ${{ steps.risk.outputs.deleted }}
+          RESTORE_STATUS: ${{ steps.restore.outcome }}
+          BUILD_STATUS: ${{ steps.build.outcome }}
+          PRIORITIZED_STATUS: ${{ steps.prioritized.outcome }}
+          TEST_STATUS: ${{ steps.tests.outcome }}
+          COVERAGE_STATUS: ${{ steps.coverage.outcome }}
+          GATE_STATUS: ${{ steps.quality_gate.outcome }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from datetime import datetime
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          env = os.environ
+          risk = env['RISK'] or 'Unavailable'
+          selected = {'Low': 'High', 'Medium': 'High + Medium', 'High': 'All (full run below)'}.get(risk, '—')
+
+          def test_metrics(path):
+              if not path.is_file():
+                  return '—', '—'
+              trx = ElementTree.parse(path).getroot()
+              times = trx.find('{*}Times').attrib
+              counters = trx.find('{*}ResultSummary/{*}Counters').attrib
+              elapsed = datetime.fromisoformat(times['finish']) - datetime.fromisoformat(times['start'])
+              result = f"{counters['passed']}/{counters['total']} passed, {counters['failed']} failed, {counters['notExecuted']} not executed"
+              return f'{elapsed.total_seconds():.2f} s', result
+
+          with open(env['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              print('## Risk and test results\n', file=summary)
+              print(f"- Risk: **{risk}** ({env['SCORE'] or '—'}/100)", file=summary)
+              print(f"- Git diff: {env['FILES'] or '—'} files, +{env['ADDED'] or '—'} / -{env['DELETED'] or '—'} lines", file=summary)
+              print(f'- First test group: **{selected}**', file=summary)
+              if risk == 'High' and env['GITHUB_EVENT_NAME'] == 'pull_request':
+                  print('- Developer approval is required in the `high-risk-review` environment.', file=summary)
+
+              print('\n| Check | Status | Duration | Result |\n| --- | --- | --- | --- |', file=summary)
+              for name, status, path in (
+                  ('Restore', 'RESTORE_STATUS', None),
+                  ('Build', 'BUILD_STATUS', None),
+                  ('Prioritized tests', 'PRIORITIZED_STATUS', 'TestResults/prioritized/Prioritized.trx'),
+                  ('Full test suite', 'TEST_STATUS', 'TestResults/LoadBalancer.Tests.trx'),
+                  ('Coverage reports', 'COVERAGE_STATUS', None),
+                  ('SonarQube Quality Gate', 'GATE_STATUS', None),
+              ):
+                  elapsed, result = test_metrics(Path(path)) if path else ('—', '—')
+                  print(f"| {name} | {env[status] or '—'} | {elapsed} | {result} |", file=summary)
+
+              coverage = next(Path('TestResults').glob('*/coverage.cobertura.xml'), None)
+              if coverage is not None:
+                  data = ElementTree.parse(coverage).getroot().attrib
+                  print(f"\nCoverage: {float(data['line-rate']):.2%} lines, {float(data['branch-rate']):.2%} branches.", file=summary)
+          PY
+
+  high-risk-review:
+    name: High-risk developer review
+    needs: sonar
+    if: github.event_name == 'pull_request' && needs.sonar.outputs.risk == 'High'
+    runs-on: ubuntu-latest
+    environment: high-risk-review
+    steps:
+      - name: Record approval
+        run: echo 'High-risk review gate completed after CI.' >> "$GITHUB_STEP_SUMMARY"

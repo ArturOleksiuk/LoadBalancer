@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+snapshot=$(mktemp -d "${TMPDIR:-/tmp}/loadbalancer-pre-commit.XXXXXX")
+trap 'rm -rf -- "$snapshot"' EXIT
+trap 'exit 1' HUP INT TERM
+
+# Check exactly what Git will commit, including partially staged files.
+git checkout-index --all --ignore-skip-worktree-bits --prefix="$snapshot/"
+cd "$snapshot"
+
+printf '%s\n' 'Checking C# formatting in the staged snapshot...'
+if ! dotnet format whitespace LoadBalancer.sln --verify-no-changes; then
+    printf '%s\n' 'Commit blocked: fix formatting or restore errors, then stage the fixes.' >&2
+    exit 1
+fi
+
+printf '%s\n' 'Running High priority tests in the staged snapshot...'
+if ! dotnet test LoadBalancer.Tests/LoadBalancer.Tests.csproj --filter 'Priority=High' \
+    -- RunConfiguration.TreatNoTestsAsError=true; then
+    printf '%s\n' 'Commit blocked: High priority tests did not pass.' >&2
+    exit 1
+fi
