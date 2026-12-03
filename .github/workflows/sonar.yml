@@ -12,11 +12,53 @@ permissions:
   contents: read
 
 jobs:
-  sonar:
-    name: Build, test and analyze
+  risk:
+    name: Assess change risk
     runs-on: ubuntu-latest
     outputs:
       risk: ${{ steps.risk.outputs.risk }}
+      score: ${{ steps.risk.outputs.score }}
+      files: ${{ steps.risk.outputs.files }}
+      added: ${{ steps.risk.outputs.added }}
+      deleted: ${{ steps.risk.outputs.deleted }}
+      reason: ${{ steps.risk.outputs.reason }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Score change risk
+        id: risk
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              git cat-file -e "${PR_BASE}^{commit}"
+              git cat-file -e "${PR_HEAD}^{commit}"
+              if git cat-file -e "$PR_BASE:scripts/risk_score.py" 2>/dev/null; then
+                scorer=$(mktemp)
+                trap 'rm -f -- "$scorer"' EXIT
+                git show "$PR_BASE:scripts/risk_score.py" > "$scorer"
+                python3 -I "$scorer" --base "$PR_BASE" --head "$PR_HEAD" --merge-base
+              else
+                printf '%s\n' 'risk=High' 'score=100' \
+                  'reason=The base commit has no risk scorer. Developer review is required.' >> "$GITHUB_OUTPUT"
+              fi
+              ;;
+            push) python3 scripts/risk_score.py --base "$PUSH_BEFORE" --head "$GITHUB_SHA" ;;
+            workflow_dispatch) python3 scripts/risk_score.py --base origin/main --head "$GITHUB_SHA" --merge-base ;;
+          esac
+
+  sonar:
+    name: Build, test and analyze
+    needs: risk
+    runs-on: ubuntu-latest
 
     env:
       SONAR_REQUIRED: ${{ github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || (github.event.pull_request.user.login != 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository)) }}
@@ -35,19 +77,6 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-
-      - name: Score change risk
-        id: risk
-        env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          case "$GITHUB_EVENT_NAME" in
-            pull_request) python3 scripts/risk_score.py --base "$PR_BASE" --head "$PR_HEAD" --merge-base ;;
-            push) python3 scripts/risk_score.py --base "$PUSH_BEFORE" --head "$GITHUB_SHA" ;;
-            workflow_dispatch) python3 scripts/risk_score.py --base origin/main --head "$GITHUB_SHA" --merge-base ;;
-          esac
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
@@ -87,9 +116,9 @@ jobs:
 
       - name: Run prioritized xUnit tests
         id: prioritized
-        if: steps.risk.outputs.risk == 'Low' || steps.risk.outputs.risk == 'Medium'
+        if: needs.risk.outputs.risk == 'Low' || needs.risk.outputs.risk == 'Medium'
         env:
-          RISK: ${{ steps.risk.outputs.risk }}
+          RISK: ${{ needs.risk.outputs.risk }}
         run: |
           filter='Priority=High'
           if [[ "$RISK" == 'Medium' ]]; then
@@ -160,11 +189,12 @@ jobs:
       - name: Write CI summary
         if: ${{ always() }}
         env:
-          RISK: ${{ steps.risk.outputs.risk }}
-          SCORE: ${{ steps.risk.outputs.score }}
-          FILES: ${{ steps.risk.outputs.files }}
-          ADDED: ${{ steps.risk.outputs.added }}
-          DELETED: ${{ steps.risk.outputs.deleted }}
+          RISK: ${{ needs.risk.outputs.risk }}
+          SCORE: ${{ needs.risk.outputs.score }}
+          FILES: ${{ needs.risk.outputs.files }}
+          ADDED: ${{ needs.risk.outputs.added }}
+          DELETED: ${{ needs.risk.outputs.deleted }}
+          RISK_REASON: ${{ needs.risk.outputs.reason }}
           RESTORE_STATUS: ${{ steps.restore.outcome }}
           BUILD_STATUS: ${{ steps.build.outcome }}
           PRIORITIZED_STATUS: ${{ steps.prioritized.outcome }}
@@ -196,7 +226,10 @@ jobs:
           with open(env['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
               print('## Risk and test results\n', file=summary)
               print(f"- Risk: **{risk}** ({env['SCORE'] or '—'}/100)", file=summary)
-              print(f"- Git diff: {env['FILES'] or '—'} files, +{env['ADDED'] or '—'} / -{env['DELETED'] or '—'} lines", file=summary)
+              if env['RISK_REASON']:
+                  print(f"- {env['RISK_REASON']}", file=summary)
+              else:
+                  print(f"- Git diff: {env['FILES'] or '—'} files, +{env['ADDED'] or '—'} / -{env['DELETED'] or '—'} lines", file=summary)
               print(f'- First test group: **{selected}**', file=summary)
               if risk == 'High' and env['GITHUB_EVENT_NAME'] == 'pull_request':
                   print('- Developer approval is required in the `high-risk-review` environment.', file=summary)
@@ -227,8 +260,8 @@ jobs:
 
   high-risk-review:
     name: High-risk developer review
-    needs: sonar
-    if: github.event_name == 'pull_request' && needs.sonar.outputs.risk == 'High'
+    needs: [risk, sonar]
+    if: github.event_name == 'pull_request' && needs.risk.outputs.risk != 'Low' && needs.risk.outputs.risk != 'Medium'
     runs-on: ubuntu-latest
     environment: high-risk-review
     steps:
