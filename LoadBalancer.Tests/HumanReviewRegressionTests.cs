@@ -5,6 +5,9 @@ namespace LoadBalancer.Tests;
 
 public sealed class HumanReviewRegressionTests
 {
+    private static readonly string[] ExpectedFirstPoolOrder = ["A1", "A2", "A1"];
+    private static readonly string[] ExpectedSecondPoolOrder = ["B1", "B2", "B1"];
+
     [Fact]
     [Trait("Priority", "High")]
     [Trait("Category", "Regression")]
@@ -40,8 +43,8 @@ public sealed class HumanReviewRegressionTests
         using Connection thirdA = firstPool.OpenConnection();
         using Connection thirdB = secondPool.OpenConnection();
 
-        Assert.Equal(new[] { "A1", "A2", "A1" }, new[] { firstA.Server.Id, secondA.Server.Id, thirdA.Server.Id });
-        Assert.Equal(new[] { "B1", "B2", "B1" }, new[] { firstB.Server.Id, secondB.Server.Id, thirdB.Server.Id });
+        Assert.Equal(ExpectedFirstPoolOrder, new[] { firstA.Server.Id, secondA.Server.Id, thirdA.Server.Id });
+        Assert.Equal(ExpectedSecondPoolOrder, new[] { firstB.Server.Id, secondB.Server.Id, thirdB.Server.Id });
     }
 
     [Theory]
@@ -154,7 +157,7 @@ public sealed class HumanReviewRegressionTests
     [Trait("Category", "Regression")]
     public void ServerConstructor_RejectsControlCharactersAndUnicodeSeparators(string id)
     {
-        Assert.Throws<ArgumentException>("id", () => new Server(id));
+        Assert.Throws<ArgumentException>(nameof(id), () => new Server(id));
     }
 
     private static ILoadBalancingStrategy CreateStrategy(bool useRoundRobin) =>

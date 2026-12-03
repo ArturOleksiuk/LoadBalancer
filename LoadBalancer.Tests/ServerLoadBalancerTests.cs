@@ -5,6 +5,8 @@ namespace LoadBalancer.Tests;
 
 public sealed class ServerLoadBalancerTests
 {
+    private static readonly string[] CaseDistinctIds = ["A", "a"];
+
     [Fact]
     [Trait("Priority", "High")]
     public void OpenConnection_UsesStrategyAndCountsOnlyTheSelectedServer()
@@ -109,6 +111,6 @@ public sealed class ServerLoadBalancerTests
 
         var balancer = new ServerLoadBalancer(servers, new RoundRobinStrategy());
 
-        Assert.Equal(new[] { "A", "a" }, balancer.Servers.Select(server => server.Id).ToArray());
+        Assert.Equal(CaseDistinctIds, balancer.Servers.Select(server => server.Id).ToArray());
     }
 }

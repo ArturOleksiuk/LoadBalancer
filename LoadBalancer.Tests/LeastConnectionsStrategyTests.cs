@@ -5,6 +5,8 @@ namespace LoadBalancer.Tests;
 
 public sealed class LeastConnectionsStrategyTests
 {
+    private static readonly int[] ExpectedConnectionCounts = [0, 2, 1];
+
     [Fact]
     [Trait("Priority", "High")]
     public void SelectServer_SkipsUnavailableServerAndChoosesAvailableMinimum()
@@ -18,7 +20,7 @@ public sealed class LeastConnectionsStrategyTests
         Server? selected = strategy.SelectServer(servers);
 
         Assert.Same(servers[2], selected);
-        Assert.Equal(new[] { 0, 2, 1 }, servers.Select(server => server.ActiveConnections).ToArray());
+        Assert.Equal(ExpectedConnectionCounts, servers.Select(server => server.ActiveConnections).ToArray());
     }
 
     [Fact]

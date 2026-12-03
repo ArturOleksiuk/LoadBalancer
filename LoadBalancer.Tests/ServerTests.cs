@@ -21,7 +21,9 @@ public sealed class ServerTests
     [Trait("Priority", "Low")]
     public void Constructor_RejectsNullId()
     {
-        Assert.Throws<ArgumentNullException>("id", () => new Server(null!));
+        string? id = null;
+
+        Assert.Throws<ArgumentNullException>(nameof(id), () => new Server(id!));
     }
 
     [Theory]
@@ -30,7 +32,7 @@ public sealed class ServerTests
     [Trait("Priority", "Low")]
     public void Constructor_RejectsBlankId(string id)
     {
-        Assert.Throws<ArgumentException>("id", () => new Server(id));
+        Assert.Throws<ArgumentException>(nameof(id), () => new Server(id));
     }
 
     [Fact]
