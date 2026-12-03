@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using LoadBalancer.Core.Strategies;
 
 namespace LoadBalancer.Core;
@@ -43,21 +44,33 @@ public sealed class ServerLoadBalancer
 
     public IReadOnlyList<Server> Servers { get; }
 
-    public Server OpenConnection()
+    public Connection OpenConnection()
     {
-        Server server = _strategy.SelectServer(Servers)
-            ?? throw new InvalidOperationException("No available servers can accept a connection.");
-
-        EnsureServerBelongsToPool(server);
-        server.OpenConnection();
-
-        return server;
+        return TryOpenConnection(out Connection? connection)
+            ? connection
+            : throw new InvalidOperationException("No available servers can accept a connection.");
     }
 
-    public void CloseConnection(Server server)
+    /// <summary>
+    /// Opens a connection, or returns false if all servers are unavailable.
+    /// </summary>
+    public bool TryOpenConnection([NotNullWhen(true)] out Connection? connection)
     {
+        Server? server = _strategy.SelectServer(Servers);
+        if (server is null)
+        {
+            if (Servers.Any(candidate => candidate.IsAvailable))
+            {
+                throw new InvalidOperationException("The strategy did not select a server from the available servers.");
+            }
+
+            connection = null;
+            return false;
+        }
+
         EnsureServerBelongsToPool(server);
-        server.CloseConnection();
+        connection = server.OpenConnection();
+        return true;
     }
 
     private void EnsureServerBelongsToPool(Server server)

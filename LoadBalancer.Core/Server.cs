@@ -9,6 +9,11 @@ public sealed class Server
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
 
+        if (id.Any(character => char.IsControl(character) || character is '\u2028' or '\u2029'))
+        {
+            throw new ArgumentException("Server ID must be a single line without control characters.", nameof(id));
+        }
+
         Id = id.Trim();
         IsAvailable = isAvailable;
     }
@@ -24,7 +29,7 @@ public sealed class Server
         IsAvailable = isAvailable;
     }
 
-    public void OpenConnection()
+    public Connection OpenConnection()
     {
         if (!IsAvailable)
         {
@@ -36,10 +41,12 @@ public sealed class Server
             throw new InvalidOperationException($"Server '{Id}' has reached the connection limit.");
         }
 
+        var connection = new Connection(this);
         ActiveConnections++;
+        return connection;
     }
 
-    public void CloseConnection()
+    internal void CloseConnection()
     {
         if (ActiveConnections == 0)
         {
